@@ -56,6 +56,44 @@ jobs:
           if [[ $(xcodebuild -version | awk '/^Xcode/{print int($2)}') -ge 27 ]]; then
             bash scripts/xcode27.sh apply
           fi
+      - name: Make the settings record explicit for Xcode 26
+        run: |
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          file = Path('packages/SettingsUI/Sources/SettingsUI/EditAccountInfoLoomLibrary.swift')
+          text = file.read_text()
+          start = text.index('        return .record([', text.index('let cachedProfile: Value'))
+          begin = text.index('            "usernames": .list(', start)
+          end = text.index('            "phone":', begin)
+          usernames = (
+              '        let usernameRecords: [Value] = peer.usernames.map { username in\n'
+              '            Value.record(["username": .string(username.username), "isActive": .bool(username.flags.contains(.isActive))])\n'
+              '        }\n'
+              '        let uploadValue: Value = uploadProgress.map { Value.double(Double($0)) } ?? .null\n'
+              '        let channelValue: Value = channel.map(channelRecord) ?? .null\n'
+          )
+          record = text[start:begin] + '            "usernames": .list(usernameRecords),\n' + text[end:]
+          record = record.replace('"uploadProgress": uploadProgress.map { .double(Double($0)) } ?? .null', '"uploadProgress": uploadValue', 1)
+          record = record.replace('"channel": channel.map(channelRecord) ?? .null', '"channel": channelValue', 1)
+          file.write_text(text[:start] + usernames + record)
+          PYTHON
+          git diff -- packages/SettingsUI/Sources/SettingsUI/EditAccountInfoLoomLibrary.swift
+          swiftc -frontend -parse packages/SettingsUI/Sources/SettingsUI/EditAccountInfoLoomLibrary.swift
+      - name: Isolate verification data from installed clients
+        run: |
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          file = Path('packages/ApiCredentials/Sources/ApiCredentials/Config.swift')
+          text = file.read_text()
+          assert 'return "ru.keepcoder.Telegram"' in text
+          text = text.replace('return "ru.keepcoder.Telegram"', 'return "local.avatarcheck.pr610"')
+          text = text.replace('return "6N38VWS5BX"', 'return "AVCHECK610"')
+          a = text.index('    public static var isolatedTestProfile:')
+          b = text.index('    public static var keychainScope:', a)
+          text = text[:a] + '    public static var isolatedTestProfile: String? { "avatar-pr610" }\n\n' + text[b:]
+          file.write_text(text)
+          PYTHON
+          swiftc -frontend -parse packages/ApiCredentials/Sources/ApiCredentials/Config.swift
       - name: Build native libraries
         run: |
           bash scripts/configure_frameworks.sh > "$RUNNER_TEMP/frameworks.log" 2>&1 || {
@@ -67,7 +105,7 @@ jobs:
           df -h "$RUNNER_TEMP"
       - name: Build the arm64 verification app
         run: |
-          xcodebuild -workspace Telegram-Mac.xcworkspace -scheme Telegram -configuration Debug \
+          xcodebuild -continueBuildingAfterErrors -workspace Telegram-Mac.xcworkspace -scheme Telegram -configuration Debug \
             -destination 'platform=macOS,arch=arm64' -skipPackagePluginValidation \
             -derivedDataPath "$RUNNER_TEMP/AvatarBuild" -jobs 3 \
             ARCHS=arm64 ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO \
@@ -82,11 +120,19 @@ jobs:
       - name: Package a separate local verification copy
         run: |
           app="$RUNNER_TEMP/AvatarBuild/Build/Products/Debug/Telegram.app"
-          test -x "$app/Contents/MacOS/Telegram"
+          if [[ ! -x "$app/Contents/MacOS/Telegram" ]]; then
+            app=$(find "$RUNNER_TEMP/AvatarBuild/Build/Products" -maxdepth 2 -name '*.app' -type d -print -quit)
+          fi
+          test -n "$app"
+          exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
+          test -x "$app/Contents/MacOS/$exe"
+          lipo -verify_arch arm64 "$app/Contents/MacOS/$exe"
           /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier local.avatarcheck.pr610' "$app/Contents/Info.plist"
           /usr/libexec/PlistBuddy -c 'Set :CFBundleName AvatarCheck' "$app/Contents/Info.plist"
           /usr/libexec/PlistBuddy -c 'Delete :SUFeedURL' "$app/Contents/Info.plist" || true
           /usr/libexec/PlistBuddy -c 'Delete :CFBundleURLTypes' "$app/Contents/Info.plist" || true
+          /usr/libexec/PlistBuddy -c 'Add :LSEnvironment dict' "$app/Contents/Info.plist" || true
+          /usr/libexec/PlistBuddy -c 'Add :LSEnvironment:TG_ISOLATED_PROFILE string avatar-pr610' "$app/Contents/Info.plist"
           codesign --force --deep --sign - "$app"
           codesign --verify --deep --strict "$app"
           mv "$app" "$RUNNER_TEMP/AvatarCheck.app"
