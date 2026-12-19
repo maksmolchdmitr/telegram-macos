@@ -1,0 +1,101 @@
+name: Build macOS avatar fix for verification
+on:
+  push:
+    branches: [build/verify-avatar-pr610]
+permissions:
+  contents: read
+concurrency:
+  group: verify-avatar-pr610
+  cancel-in-progress: true
+jobs:
+  build:
+    if: github.repository == 'maksmolchdmitr/telegram-macos'
+    runs-on: macos-26
+    timeout-minutes: 340
+    env:
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+      CARGO_BUILD_JOBS: '3'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      SOURCE_REV: 4b529ce98fa739a0fe314b679e9d00a6dee7c0b0
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check host and Xcode
+        run: |
+          df -h "$RUNNER_TEMP"
+          uname -m
+          ls -d /Applications/Xcode*.app
+          xcode=$(python3 - <<'PY'
+          import glob, re
+          apps = glob.glob('/Applications/Xcode_26*.app')
+          print(max(apps, key=lambda a: tuple(map(int, re.findall(r'\d+', a)))) if apps else '/Applications/Xcode.app')
+          PY
+          )
+          echo "DEVELOPER_DIR=$xcode/Contents/Developer" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$xcode/Contents/Developer" xcodebuild -version
+          arch -x86_64 /usr/bin/true
+          rustup --version
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.SOURCE_REV }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Resolve pinned dependencies
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_REV"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git submodule update --init --recursive --depth 1 --jobs 4 || git submodule update --init --recursive --depth 1 --jobs 2
+          df -h "$RUNNER_TEMP"
+      - name: Prepare build tools
+        run: |
+          brew install cmake ninja meson nasm yasm openssl@3 zlib autoconf libtool automake pkgconf
+          if [[ $(xcodebuild -version | awk '/^Xcode/{print int($2)}') -ge 27 ]]; then
+            bash scripts/xcode27.sh apply
+          fi
+      - name: Build native libraries
+        run: |
+          bash scripts/configure_frameworks.sh > "$RUNNER_TEMP/frameworks.log" 2>&1 || {
+            tail -100 "$RUNNER_TEMP/frameworks.log"
+            grep -Em 30 'error:|fatal:|No space left' "$RUNNER_TEMP/frameworks.log" || true
+            df -h "$RUNNER_TEMP"
+            exit 1
+          }
+          df -h "$RUNNER_TEMP"
+      - name: Build the arm64 verification app
+        run: |
+          xcodebuild -workspace Telegram-Mac.xcworkspace -scheme Telegram -configuration Debug \
+            -destination 'platform=macOS,arch=arm64' -skipPackagePluginValidation \
+            -derivedDataPath "$RUNNER_TEMP/AvatarBuild" -jobs 3 \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            DEBUG_INFORMATION_FORMAT=dwarf GCC_GENERATE_DEBUGGING_SYMBOLS=NO \
+            SFEED_URL="" build > "$RUNNER_TEMP/app.log" 2>&1 || {
+              grep -Em 60 'error:|fatal:|No space left' "$RUNNER_TEMP/app.log" || true
+              tail -45 "$RUNNER_TEMP/app.log"
+              df -h "$RUNNER_TEMP"
+              exit 1
+            }
+      - name: Package a separate local verification copy
+        run: |
+          app="$RUNNER_TEMP/AvatarBuild/Build/Products/Debug/Telegram.app"
+          test -x "$app/Contents/MacOS/Telegram"
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier local.avatarcheck.pr610' "$app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleName AvatarCheck' "$app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Delete :SUFeedURL' "$app/Contents/Info.plist" || true
+          /usr/libexec/PlistBuddy -c 'Delete :CFBundleURLTypes' "$app/Contents/Info.plist" || true
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          mv "$app" "$RUNNER_TEMP/AvatarCheck.app"
+          ditto -c -k --keepParent "$RUNNER_TEMP/AvatarCheck.app" "$RUNNER_TEMP/AvatarCheck.zip"
+          shasum -a 256 "$RUNNER_TEMP/AvatarCheck.zip"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: AvatarCheck-arm64-4b529ce
+          path: ${{ runner.temp }}/AvatarCheck.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
