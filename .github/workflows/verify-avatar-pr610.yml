@@ -94,6 +94,68 @@ jobs:
           file.write_text(text)
           PYTHON
           swiftc -frontend -parse packages/ApiCredentials/Sources/ApiCredentials/Config.swift
+      - name: Use explicit types in large Loom records
+        run: |
+          cat > "$RUNNER_TEMP/split-record.py" <<'PYTHON'
+          import re
+          import sys
+          from pathlib import Path
+          import subprocess
+
+          def split_record(file, line):
+              file = file.resolve()
+              if not file.is_relative_to(Path('packages').resolve()) or file.suffix != '.swift':
+                  return False
+              rows = file.read_text().splitlines(keepends=True)
+              prefix = re.fullmatch(r'( *)return (?:Value)?\.record\(\[\s*',rows[line])
+              if not prefix:
+                  return False
+              space = prefix[1]
+              names = []
+              fields = []
+              for i in range(line+1,min(len(rows),line+90)):
+                  if rows[i].strip()=='])':
+                      break
+                  match=re.fullmatch(r' +"(\w+)": (.+?),?\s*', rows[i])
+                  if not match or not match[2].strip() or match[2].endswith(('{','[','(')):
+                      return False
+                  name = f'field{line}_{match[1]}'
+                  names.append(f'{space}let {name}: Value = {match[2]}\n')
+                  fields.append(f'{space}    "{match[1]}": {name},\n')
+              else:
+                  return False
+              if len(fields)<4 or len(fields)!=len(set(fields)):
+                  return False
+              rows[line:i]=names+[rows[line]]+fields
+              file.write_text(''.join(rows))
+              print('Split record in',file.name,line+1,len(fields),'fields')
+              subprocess.run(['swiftc','-frontend','-parse',str(file)],check=True)
+              return True
+
+          if sys.argv[1]=='initial':
+              assert split_record(Path('packages/GroupCallScreenUI/Sources/GroupCallScreenUI/GroupCallSettingsLoomLibrary.swift'),61)
+          else:
+              changed = False
+              errors=set(re.findall(r'^(.+?\.swift):(\d+):\d+: error: the compiler is unable to type-check this expression',Path(sys.argv[1]).read_text(errors='replace'),re.M))
+              for f,n in sorted(errors,key=lambda pair:int(pair[1]),reverse=True):
+                  changed=split_record(Path(f),int(n)-1) or changed
+              if not changed:
+                  sys.exit(1)
+          PYTHON
+          python3 "$RUNNER_TEMP/split-record.py" initial
+      - name: Restore native outputs
+        id: native
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            core-xprojects/*/build
+            packages/WalletEngine/wallet_engineFFI.xcframework
+            packages/WalletEngine/Sources/WalletEngineFFI/WalletEngineFFI.swift
+            submodules/telegram-ios/submodules/MTProtoRustEngine/MTProtoEngineFFI.xcframework
+            third-party/widget-sandbox/packages/nova-engine/NovaEngineFFI.xcframework
+            third-party/widget-sandbox/packages/nova-engine/manifest.sha256
+            third-party/widget-sandbox/packages/nova-engine/BUILD_INFO
+          key: avatarcheck-arm64-libs-4b529ce-v1
       - name: Build native libraries
         run: |
           bash scripts/configure_frameworks.sh > "$RUNNER_TEMP/frameworks.log" 2>&1 || {
@@ -103,20 +165,45 @@ jobs:
             exit 1
           }
           df -h "$RUNNER_TEMP"
+      - name: Measure native outputs
+        id: size
+        run: |
+          kb=$(du -sk core-xprojects/*/build packages/WalletEngine/wallet_engineFFI.xcframework submodules/telegram-ios/submodules/MTProtoRustEngine/MTProtoEngineFFI.xcframework third-party/widget-sandbox/packages/nova-engine | awk '{n+=$1} END{print n}')
+          echo "kb=$kb" >> "$GITHUB_OUTPUT"
+      - name: Save native outputs within the free cache allowance
+        if: steps.native.outputs.cache-hit != 'true' && fromJSON(steps.size.outputs.kb) < 6000000
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            core-xprojects/*/build
+            packages/WalletEngine/wallet_engineFFI.xcframework
+            packages/WalletEngine/Sources/WalletEngineFFI/WalletEngineFFI.swift
+            submodules/telegram-ios/submodules/MTProtoRustEngine/MTProtoEngineFFI.xcframework
+            third-party/widget-sandbox/packages/nova-engine/NovaEngineFFI.xcframework
+            third-party/widget-sandbox/packages/nova-engine/manifest.sha256
+            third-party/widget-sandbox/packages/nova-engine/BUILD_INFO
+          key: avatarcheck-arm64-libs-4b529ce-v1
       - name: Build the arm64 verification app
         run: |
-          xcodebuild -workspace Telegram-Mac.xcworkspace -scheme Telegram -configuration Debug \
-            -destination 'platform=macOS,arch=arm64' -skipPackagePluginValidation \
-            -derivedDataPath "$RUNNER_TEMP/AvatarBuild" -jobs 3 \
-            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            DEBUG_INFORMATION_FORMAT=dwarf GCC_GENERATE_DEBUGGING_SYMBOLS=NO \
-            SFEED_URL="" build > "$RUNNER_TEMP/app.log" 2>&1 || {
-              grep -Em 60 'error:|fatal:|No space left' "$RUNNER_TEMP/app.log" || true
-              tail -45 "$RUNNER_TEMP/app.log"
-              df -h "$RUNNER_TEMP"
-              exit 1
-            }
+          build_app() {
+            xcodebuild -workspace Telegram-Mac.xcworkspace -scheme Telegram -configuration Debug \
+              -destination 'platform=macOS,arch=arm64' -skipPackagePluginValidation \
+              -derivedDataPath "$RUNNER_TEMP/AvatarBuild" -jobs 3 \
+              ARCHS=arm64 ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+              DEBUG_INFORMATION_FORMAT=dwarf GCC_GENERATE_DEBUGGING_SYMBOLS=NO \
+              SFEED_URL="" build > "$RUNNER_TEMP/app.log" 2>&1
+          }
+          for round in 1 2 3 4 5; do
+            if build_app; then
+              break
+            fi
+            grep -Em 60 'error:|fatal:|No space left|Undefined symbols|linker command' "$RUNNER_TEMP/app.log" || true
+            tail -35 "$RUNNER_TEMP/app.log"
+            df -h "$RUNNER_TEMP"
+            if [[ "$round" == 5 ]]; then exit 1; fi
+            python3 "$RUNNER_TEMP/split-record.py" "$RUNNER_TEMP/app.log"
+          done
       - name: Package a separate local verification copy
         run: |
           app="$RUNNER_TEMP/AvatarBuild/Build/Products/Debug/Telegram.app"
