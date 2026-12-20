@@ -158,7 +158,8 @@ jobs:
           key: avatarcheck-arm64-libs-4b529ce-v1
       - name: Build native libraries
         run: |
-          bash scripts/configure_frameworks.sh > "$RUNNER_TEMP/frameworks.log" 2>&1 || {
+          set -o pipefail
+          bash scripts/configure_frameworks.sh 2>&1 | tee "$RUNNER_TEMP/frameworks.log" | awk '/^framework-stamp: / { print; fflush() }' || {
             tail -100 "$RUNNER_TEMP/frameworks.log"
             grep -Em 30 'error:|fatal:|No space left' "$RUNNER_TEMP/frameworks.log" || true
             df -h "$RUNNER_TEMP"
@@ -185,6 +186,7 @@ jobs:
           key: avatarcheck-arm64-libs-4b529ce-v1
       - name: Build the arm64 verification app
         run: |
+          set -o pipefail
           build_app() {
             xcodebuild -workspace Telegram-Mac.xcworkspace -scheme Telegram -configuration Debug \
               -destination 'platform=macOS,arch=arm64' -skipPackagePluginValidation \
@@ -192,7 +194,8 @@ jobs:
               ARCHS=arm64 ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO \
               CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
               DEBUG_INFORMATION_FORMAT=dwarf GCC_GENERATE_DEBUGGING_SYMBOLS=NO \
-              SFEED_URL="" build > "$RUNNER_TEMP/app.log" 2>&1
+              SFEED_URL="" build 2>&1 | tee "$RUNNER_TEMP/app.log" | \
+              awk '/^SwiftEmitModule / && !seen[$NF]++ {print substr($0,1,160); fflush()} /^\*\* BUILD/ {print; fflush()}'
           }
           for round in 1 2 3 4 5; do
             if build_app; then
